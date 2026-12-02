@@ -1,0 +1,76 @@
+services:
+  postgres:
+    image: ${EZREMEMBER_POSTGRES_IMAGE:-pgvector/pgvector:pg17}
+    networks: [backend]
+    environment:
+      POSTGRES_DB: ezremember
+      POSTGRES_USER: ezremember
+      POSTGRES_PASSWORD: ${EZREMEMBER_DB_PASSWORD:?设置 EZREMEMBER_DB_PASSWORD}
+    volumes:
+      - ${EZREMEMBER_DATA_DIR:-./.ezremember/data}/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ezremember", "-d", "ezremember"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  hub:
+    image: ${EZREMEMBER_HUB_IMAGE:-ezremember-hub:local}
+    build: .
+    restart: unless-stopped
+    networks: [default, backend]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: &database
+        PGHOST: postgres
+        PGUSER: ezremember
+        PGDATABASE: ezremember
+        PGPASSWORD: ${EZREMEMBER_DB_PASSWORD:?设置 EZREMEMBER_DB_PASSWORD}
+        EZREMEMBER_EMBEDDING_URL: http://embedding:11434
+        EZREMEMBER_DATA_DIR: /data
+      EZREMEMBER_TOKEN: ${EZREMEMBER_TOKEN:?设置 EZREMEMBER_TOKEN}
+    volumes:
+      - ${EZREMEMBER_DATA_DIR:-./.ezremember/data}/memory:/data
+    ports:
+      - "127.0.0.1:${EZREMEMBER_PORT:-8400}:8400"
+  embedding:
+    image: &ollama ${EZREMEMBER_OLLAMA_IMAGE:-ollama/ollama:0.12.11@sha256:3d8a05e3432d50ea57594fabe971e46cc8fe963a0f9f8c40400bd56cd5388e47}
+    networks: [backend]
+    depends_on:
+      embedding-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    cpus: 4
+    mem_limit: 4g
+    environment:
+      OLLAMA_MODELS: /models
+      OLLAMA_KEEP_ALIVE: "-1"
+      OLLAMA_NUM_PARALLEL: "1"
+    volumes:
+      - ${EZREMEMBER_DATA_DIR:-./.ezremember/data}/models/ollama:/models:ro
+  embedding-init:
+    image: *ollama
+    entrypoint: ["/bin/sh", "/bootstrap-model.sh"]
+    environment:
+      OLLAMA_MODELS: /models
+    volumes:
+      - ${EZREMEMBER_DATA_DIR:-./.ezremember/data}/models/ollama:/models
+      - ./bootstrap-model.sh:/bootstrap-model.sh:ro
+      - ./ezremember/model.sha256:/model.sha256:ro
+  indexer:
+    image: ${EZREMEMBER_HUB_IMAGE:-ezremember-hub:local}
+    pull_policy: never
+    networks: [backend]
+    command: ["ezremember", "index", "run"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *database
+    volumes:
+      - ${EZREMEMBER_DATA_DIR:-./.ezremember/data}/memory:/data
+
+networks:
+  backend:
+    internal: true

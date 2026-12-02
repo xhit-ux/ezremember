@@ -1,0 +1,9 @@
+.git
+.env
+.ezremember
+.venv
+.pytest_cache
+example_proj
+legacy
+notes
+**/__pycache__

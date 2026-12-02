@@ -1,0 +1,8 @@
+notes/
+legacy/
+/example_proj/*/
+/.ezremember/
+/.venv/
+/.env
+__pycache__/
+/.pytest_cache/
