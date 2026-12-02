@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -5,6 +6,8 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 from ezremember.local_model import CHUNK_BYTES, chunks
 
@@ -80,6 +83,21 @@ def test_local_embedding_retrieval():
         assert recalled["results"][0]["id"] == legacy["id"]
         assert recalled["results"][0]["evidence_ids"] == [legacy_evidence]
         assert call("read_evidence", id=legacy_evidence)["text"].endswith("使用 Zstandard。")
+
+        async def recall_with_mcp():
+            async with httpx.AsyncClient(headers=client.headers) as transport:
+                async with streamable_http_client(f"{url.rstrip('/')}/mcp/", http_client=transport) as (reader, writer, _):
+                    async with ClientSession(reader, writer) as agent:
+                        await agent.initialize()
+                        hit = await agent.call_tool("search", {"request": {
+                            "query": "What compression format did Codex use for past sessions?",
+                            "scope": scope, "retrieval": "semantic",
+                        }})
+                        assert not hit.isError and hit.structuredContent["results"][0]["id"] == legacy["id"]
+                        source = await agent.call_tool("read_evidence", {"request": {"id": legacy_evidence}})
+                        assert not source.isError and source.structuredContent["text"].endswith("使用 Zstandard。")
+
+        asyncio.run(recall_with_mcp())
         assert search("primary_database", retrieval="hybrid")["results"][0]["id"] == after["id"]
         assert search("记忆系统以前考虑过哪一种数据库？", as_of="2026-01-20T00:00:00Z")["results"][0]["id"] == before["id"]
         current = search("使用什么数据库？")

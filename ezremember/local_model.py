@@ -85,7 +85,8 @@ class LocalModel:
                     raise ModelInvalid("Ollama 返回错误的模型或向量数量")
                 for vector in vectors:
                     if len(vector) != DIMENSIONS or not all(
-                        math.isfinite(number) and abs(number) <= 1e30 for number in vector
+                        type(number) in (int, float) and math.isfinite(number) and abs(number) <= 1e30
+                        for number in vector
                     ) or not any(abs(number) >= 1e-30 for number in vector):
                         raise ModelInvalid("Ollama 返回的向量维度或数值无效")
                 return vectors

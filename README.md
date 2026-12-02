@@ -15,7 +15,7 @@ EZREMEMBER_TOKEN=<随机令牌>
 docker compose up --build -d
 ```
 
-HTTP 接口默认使用 `http://127.0.0.1:8400/api/`，MCP 使用 `http://127.0.0.1:8400/mcp/`。健康检查为 `GET /health`。将令牌设为 Agent 进程的 `EZREMEMBER_TOKEN`，HTTP 和 MCP 请求需带 `Authorization: Bearer <令牌>`。部署从空记忆库开始。
+HTTP 接口默认使用 `http://127.0.0.1:8400/api/`，MCP 使用 `http://127.0.0.1:8400/mcp/`。健康检查为 `GET /health`。将令牌设为 Agent 进程的 `EZREMEMBER_TOKEN`，HTTP 和 MCP 请求需带 `Authorization: Bearer <令牌>`。新数据目录从空记忆库开始。运行 `docker compose down` 可停止服务并删除项目容器和网络，再次启动时继续使用持久目录中的数据。
 
 Compose 使用 Ollama 在 CPU 上运行 `qwen3-embedding:0.6b`，由独立的 `indexer` 生成 512 维向量。首次启动需要下载约 639 MB 权重。模型保存在数据根目录的 `models/ollama`，后续启动验证本地清单和权重摘要。Ollama 只接入 Compose 内部网络，配置为单并发、4 个 CPU 核的配额及 4 GiB 内存上限。
 
@@ -118,14 +118,14 @@ docker compose exec hub ezremember backup /data/export
 ```sh
 docker compose up -d --wait postgres
 docker compose run --rm hub ezremember restore /data/export
-docker compose up -d hub
+docker compose up -d
 ```
 
 备份记录原始对象的校验值，并包含 PostgreSQL 一致性快照。恢复要求目标数据库为空，使用相同版本的 PostgreSQL 与扩展。更换数据根目录后，证据仍使用稳定 ID 读取。
 
 ### 离线迁移
 
-源机器创建上述备份后，从工作区运行下面的命令。使用与启动 Compose 时相同的设置。离线包包含数据库、证据、模型和实际使用的镜像，请使用私有目录传输。
+源机器创建上述备份后，从工作区运行下面的命令。使用与启动 Compose 时相同的设置。离线包包含数据库、证据、模型和 Compose 配置所引用的本地镜像，请使用私有目录传输。
 
 ```sh
 uv run ezremember bundle export <数据根目录> <数据根目录>/memory/export <离线包目录>
@@ -147,3 +147,5 @@ docker compose --env-file .env --env-file <目标数据目录>/images.env up -d 
 运行 `uv run pytest`。将 `EZREMEMBER_TEST_DSN` 指向允许创建隔离数据库的 PostgreSQL 实例后，可执行并发、备份恢复和 MCP 网络调用测试。设置 `EZREMEMBER_TEST_HUB` 和 `EZREMEMBER_TOKEN` 可验证隔离 Compose 服务的真实语义检索。设置 `EZREMEMBER_TEST_LEGACY` 可在本机核对归档并测试读取。
 
 在隔离 Compose 项目上运行 `uv run python tests/benchmark_embedding.py --project <项目名>`，可以测量检索命中率、响应时间、Qwen Token 用量和推理容器内存峰值。基准会向测试数据库写入记忆，`EZREMEMBER_TEST_HUB` 应指向该项目。
+
+i9-12900H 本机测量使用默认 4 个 CPU 核配额。六个已标注查询中，文本检索有一个命中前五项，语义和混合检索的六个正确结果均列首位。一个无相关答案的查询返回空结果。冷模型的就绪检查用时 3.77 秒。混合热查询 P50 为 383 毫秒，P95 为 513 毫秒。24 条正文的索引吞吐约为每秒 3.9 条，索引期间混合查询 P95 为 1.40 秒，推理容器内存峰值约 1.87 GiB。六项混合查询分别返回 36 至 66 个 Qwen Token 的正文。

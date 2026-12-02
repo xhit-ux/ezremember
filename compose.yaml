@@ -61,6 +61,7 @@ services:
   indexer:
     image: ${EZREMEMBER_HUB_IMAGE:-ezremember-hub:local}
     pull_policy: never
+    init: true
     networks: [backend]
     command: ["ezremember", "index", "run"]
     restart: unless-stopped

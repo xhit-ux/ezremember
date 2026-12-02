@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from uuid import uuid4
 
 from .backup import validate_backup
 from .local_model import FILES, sha256, verify_model
@@ -52,14 +53,22 @@ def image_alias(service, identity):
 
 
 def copy_model(source, dest):
-    for relative, expected in FILES.items():
+    for relative in sorted(FILES):
+        expected = FILES[relative]
         target = dest / relative
         if target.exists():
             if sha256(target) != expected:
                 raise ValueError(f"目标模型文件已有不同内容：{target}")
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source / relative, target)
+        staging = target.with_name(f".{target.name}-{uuid4().hex}")
+        try:
+            shutil.copyfile(source / relative, staging)
+            if sha256(staging) != expected:
+                raise ValueError(f"复制的模型文件摘要不符：{relative}")
+            staging.replace(target)
+        finally:
+            staging.unlink(missing_ok=True)
 
 
 def bundle_load(source, data_dir):
@@ -73,11 +82,11 @@ def bundle_load(source, data_dir):
     tar = source / "images.tar"
     if sha256(tar) != manifest["images_sha256"]:
         raise ValueError("离线镜像归档摘要不符")
-    validate_backup(source / "backup")
+    backup_manifest = validate_backup(source / "backup")
     verify_model(source / "models")
     export = data_dir / "memory" / "export"
-    if export.exists():
-        raise ValueError(f"备份目标已经存在：{export}")
+    if export.exists() and validate_backup(export) != backup_manifest:
+        raise ValueError(f"备份目标已有不同内容：{export}")
     docker("image", "load", "-i", str(tar))
     settings = []
     for service, identity in images.items():
@@ -86,7 +95,15 @@ def bundle_load(source, data_dir):
             raise ValueError(f"导入镜像摘要不符：{service}")
         settings.append(f"{IMAGE_VARS[service]}={alias}")
     copy_model(source / "models", data_dir / "models" / "ollama")
-    shutil.copytree(source / "backup", export)
+    if not export.exists():
+        staging = export.with_name(f".export-{uuid4().hex}")
+        try:
+            shutil.copytree(source / "backup", staging)
+            validate_backup(staging)
+            staging.rename(export)
+        finally:
+            if staging.exists() and staging.resolve().is_relative_to(data_dir):
+                shutil.rmtree(staging)
     env_file = data_dir / "images.env"
     env_file.write_text("\n".join(settings) + "\n", encoding="utf-8")
     return {"env_file": str(env_file), "backup": str(export)}
