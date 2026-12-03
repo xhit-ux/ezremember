@@ -90,7 +90,11 @@ API、MCP 和 CLI 使用同一数据结构。HTTP 直接发送 JSON 对象，MCP
 - `turn` 接收分支 ID、客户端、会话、轮次和若干引用证据的条目。空 `items` 表示已检查无新增。同一键的相同提交返回原收据。
 - `merge` 接收所选版本 ID，提交到主记忆。日常对话或其他场景可以直接操作个人主记忆。修订使用 `memory_id` 和 `expected_revision`，并附上新的依据。
 - `abandon` 依据用户原话结束一次尝试，并记录可供后续查询的经验。工作状态随所属尝试进入历史。
-- `search` 接收文字，支持话题、范围、当前分支、历史模式、生效与收录时间及返回正文长度预算。默认 `retrieval: hybrid` 结合文本与语义检索，可显式选择 `lexical` 或 `semantic`。响应包含实际使用的 `retrieval`、`index_pending` 和 `degraded_reason`。模型不可用时，混合查询返回文本结果，语义查询返回 HTTP 503。已有调用者仍可提交 `embedding: {model, values}` 查询同一模型的向量。
+- `search` 从正文、上下文标签和决定键检索。默认 `retrieval: auto` 在完整标签或决定键精确命中时直接使用文本检索，其余查询结合文本与语义。可显式指定 `lexical`、`semantic` 或 `hybrid`，也可继续提供 `embedding: {model, values}`。响应包含实际检索方式、待处理索引状态与降级原因。模型不可用时，混合查询返回文本结果，显式语义查询返回 HTTP 503。
+- 当前查询通过 `results` 返回已发布和当前分支的适用版本，通过 `related_unmerged` 返回其他分支的相关线索。已有正式决定时，同一决定的未合并版本也作为线索提供。两组共用范围、时间、条数和正文预算。历史查询使用 `mode: history`，扩大范围使用 `broader: true`。
+- `list_memories` 按收录时间浏览版本。支持 `scope`、全部指定的 `contexts`、`branch`、`status`、`published` 以及 `recorded_from` 至 `recorded_before` 的时间区间。起始时间包含在内，结束时间不包含。将返回的 `next_cursor` 用作下一次查询的 `cursor`。
+- `retract` 接收轮次标识、分支、`memory_id`、`expected_revision`、理由和证据 ID，提交撤回版本并返回收据。合并撤回版本后，旧结论退出主记忆的当前查询。历史正文和证据仍可读取。
+- `docker compose exec hub ezremember storage status` 查看数据库、向量表、索引和证据文件的容量。
 - `read_evidence` 按 ID 分段读取正文。二进制附件使用 `binary: true`。
 
 `ezremember` 使用 PostgreSQL 作为自身的项目规范。需要在共享记忆中登记该规范时，把用户的要求作为证据写入 `scope=project:ezremember`、`decision_key=storage.primary_database`，再合并到主记忆。其他项目可以使用自己的范围和决定。

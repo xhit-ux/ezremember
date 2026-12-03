@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from datetime import UTC, datetime
+from itertools import zip_longest
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,8 +12,9 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .indexer import active_index, invalidate, prepare_index
-from .local_model import SPEC, LocalModel, ModelInvalid, ModelUnavailable
-from .models import Abandon, Branch, Evidence, Item, Merge, ReadEvidence, Receipt, Search, Turn
+from .lexical import backfill_search, index_revision, initialize_lexical, normalized, search_terms
+from .local_model import QUERY_MAX_DISTANCE, SPEC, LocalModel, ModelInvalid, ModelUnavailable
+from .models import Abandon, Branch, Evidence, Item, ListMemories, Merge, ReadEvidence, Receipt, Retract, Search, Turn
 from .ranking import rrf
 
 LOCK = 712480330
@@ -64,10 +66,13 @@ class Store:
 
     def initialize(self):
         self.blobs.mkdir(parents=True, exist_ok=True)
+        initialize_lexical(self.root)
         schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         with self.connect() as db:
             self.lock(db)
             db.execute(schema)
+            db.execute(Path(__file__).with_name("lexical_schema.sql").read_text(encoding="utf-8"))
+            backfill_search(db)
             if db.execute("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'").fetchone():
                 db.execute("CREATE EXTENSION IF NOT EXISTS vector")
                 db.execute(Path(__file__).with_name("vector_schema.sql").read_text(encoding="utf-8"))
@@ -181,24 +186,53 @@ class Store:
             return row["result"] if row else {"status": "missing"}
 
     def turn(self, value: Turn):
-        checksum = fingerprint(value)
         with self.connect() as db:
             self.lock(db)
-            existing = self._receipt(db, value)
-            if existing:
-                if existing["fingerprint"] != checksum:
-                    raise Error(409, "该轮次已提交不同内容，请使用单独的修订轮次")
-                return existing["result"]
-            self._active_branch(db, value.branch)
-            identity = uuid4()
-            result = {"id": str(identity), "status": "submitted" if value.items else "no_changes"}
-            db.execute("""
-                INSERT INTO receipts (id, branch, agent, session_id, turn_id, fingerprint, result)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-            """, (identity, value.branch, value.agent, value.session_id, value.turn_id, checksum, Jsonb(result)))
-            result["revisions"] = [self._revision(db, value.branch, identity, item) for item in value.items]
-            db.execute("UPDATE receipts SET result = %s WHERE id = %s", (Jsonb(result), identity))
-            return result
+            checksum = fingerprint(value)
+            existing = self._retry(db, value, checksum)
+            if existing is not None:
+                return existing
+            return self._submit(db, value, checksum, value.items)
+
+    def retract(self, value: Retract):
+        with self.connect() as db:
+            self.lock(db)
+            checksum = fingerprint(value)
+            existing = self._retry(db, value, checksum)
+            if existing is not None:
+                return existing
+            head = self._head(db, value.memory_id, value.branch)
+            if head is None or head["id"] != value.expected_revision:
+                latest = head["id"] if head else None
+                raise Error(409, f"记忆版本冲突，最新版本为 {latest}")
+            if head["status"] == "retracted":
+                raise Error(409, "当前版本已经撤回")
+            item = Item(
+                memory_id=value.memory_id, expected_revision=value.expected_revision, status="retracted",
+                body=head["body"], kind=head["kind"], contexts=head["contexts"],
+                reason=value.reason, evidence_ids=value.evidence_ids,
+            )
+            return self._submit(db, value, checksum, [item])
+
+    def _retry(self, db, value, checksum):
+        existing = self._receipt(db, value)
+        if existing is not None:
+            if existing["fingerprint"] != checksum:
+                raise Error(409, "该轮次已提交不同内容，请使用单独的修订轮次")
+            return existing["result"]
+        return None
+
+    def _submit(self, db, value, checksum, items):
+        self._active_branch(db, value.branch)
+        identity = uuid4()
+        result = {"id": str(identity), "status": "submitted" if items else "no_changes"}
+        db.execute("""
+            INSERT INTO receipts (id, branch, agent, session_id, turn_id, fingerprint, result)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """, (identity, value.branch, value.agent, value.session_id, value.turn_id, checksum, Jsonb(result)))
+        result["revisions"] = [self._revision(db, value.branch, identity, item) for item in items]
+        db.execute("UPDATE receipts SET result = %s WHERE id = %s", (Jsonb(result), identity))
+        return result
 
     @staticmethod
     def _active_branch(db, branch):
@@ -253,6 +287,7 @@ class Store:
             identity, memory_id, branch, item.expected_revision, receipt, item.body, item.kind, item.status,
             sorted(set(item.contexts)), evidence_ids, item.reason, item.effective_at or now(),
         ))
+        index_revision(db, identity, item.body, item.contexts, memory["decision_key"] if memory else item.decision_key)
         if item.embedding:
             if not self.vector_available(db):
                 raise Error(422, "当前 PostgreSQL 未启用 pgvector")
@@ -334,16 +369,18 @@ class Store:
 
     def search(self, value: Search):
         query = value.query
+        phrase = normalized(query)
+        pattern = phrase.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         instant = now()
         values = {
             "branch": value.branch, "scope": value.scope or "personal", "broader": value.broader,
             "as_of": value.as_of or instant, "known": value.known_at or instant, "contexts": value.contexts,
-            "query": query, "pattern": "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%",
-            "history": value.mode == "history", "predecessor": None,
-            "candidate_limit": value.limit * 4,
+            "phrase": phrase, "pattern": "%" + pattern + "%", "terms": search_terms(query),
+            "history": value.mode == "history", "limit_history_as_of": value.as_of is not None, "predecessor": None,
+            "candidate_limit": value.limit * 4, "max_distance": QUERY_MAX_DISTANCE,
         }
         vector, reason = None, None
-        if value.retrieval != "lexical" and value.embedding is None:
+        if value.retrieval in ("hybrid", "semantic") and value.embedding is None:
             vector, reason = self.query_embedding(query)
             if reason and value.retrieval == "semantic":
                 raise Error(503, reason)
@@ -358,6 +395,9 @@ class Store:
                 values["predecessor"] = branch["predecessor"]
             if lexical:
                 lists.append(db.execute(SEARCH_CTE + TEXT_SEARCH, values).fetchall())
+                if value.retrieval == "auto" and value.embedding is None:
+                    if not any(row["exact_field"] for row in lists[0]):
+                        vector, reason = self.query_embedding(query)
             if value.embedding and value.retrieval != "lexical":
                 if not self.vector_available(db):
                     raise Error(422, "当前 PostgreSQL 未启用 pgvector")
@@ -380,93 +420,207 @@ class Store:
                             raise Error(503, reason)
                     else:
                         values.update(index_id=index["id"], vector=json.dumps(vector))
-                        lists.append(db.execute(SEARCH_CTE + LOCAL_VECTOR_SEARCH, values).fetchall())
+                        neighbors = db.execute(SEARCH_CTE + LOCAL_VECTOR_SEARCH, values).fetchall()
+                        lists.append([row for row in neighbors if row["distance"] <= values["max_distance"]])
                         semantic = True
-        ranked = [[str(row["id"]) for row in rows] for rows in lists]
-        results = {str(row["id"]): row for rows in lists for row in rows}
-        ids, _ = rrf(ranked, rank_const=60)
-        positions = {key: index for index, key in enumerate(ids)}
-        ids.sort(key=lambda key: (
-            not (lexical and results[key]["decision_key"] == query),
-            not results[key]["in_context"], positions[key],
-        ))
-        output = []
-        left = value.max_chars
-        for key in ids[:value.limit]:
-            if left <= 0:
-                break
-            row = results[key]
-            body = row["body"][:left]
-            left -= len(body)
-            fields = ("id", "memory_id", "previous", "branch", "kind", "status", "scope",
-                      "decision_key", "contexts", "evidence_ids", "reason", "effective_at", "recorded_at",
-                      "published_at", "abandoned_at")
-            item = {field: row[field] for field in fields}
-            if item["reason"]:
-                item["reason"] = item["reason"][:left]
-                left -= len(item["reason"])
-            output.append(item | {"body": body, "truncated": len(body) < len(row["body"])})
+        primary = ranked_revisions(lists, unmerged=False)
+        clues = ranked_revisions(lists, unmerged=True)
+        selected = [row for pair in zip_longest(primary, clues) for row in pair if row is not None][:value.limit]
+        rendered = render_revisions(selected, value.max_chars)
         method = ("hybrid" if lexical else "semantic") if semantic else "lexical"
         return {
-            "results": output, "suggest_broader": not value.broader and len(output) < 2,
+            "results": [item for row, item in zip(selected, rendered, strict=True) if not row["unmerged"]],
+            "related_unmerged": [item for row, item in zip(selected, rendered, strict=True) if row["unmerged"]],
+            "suggest_broader": not value.broader and len(rendered) < 2,
             "retrieval": method, "index_pending": pending, "degraded_reason": reason,
         }
 
+    def list_memories(self, value: ListMemories):
+        params = value.model_dump()
+        cursor = params.pop("cursor")
+        params.update(cursor_at=cursor["recorded_at"] if cursor else None, cursor_id=cursor["id"] if cursor else None)
+        params["limit"] += 1
+        with self.connect() as db:
+            rows = db.execute(LIST_MEMORIES, params).fetchall()
+        page = rows[:value.limit]
+        next_cursor = {key: page[-1][key] for key in ("recorded_at", "id")} if len(rows) > value.limit else None
+        return {"results": render_revisions(page, value.max_chars, excerpt_chars=300), "next_cursor": next_cursor}
+
+    def storage_status(self):
+        with self.connect() as db:
+            self.lock(db)
+            report = db.execute("""
+                SELECT pg_database_size(current_database()) AS database_bytes,
+                       count(*) AS evidence_count, count(DISTINCT digest) AS referenced_objects
+                FROM evidence
+            """).fetchone()
+            report.update(db.execute("""
+                SELECT COALESCE(sum(pg_table_size(oid)), 0)::bigint AS vector_table_bytes,
+                       COALESCE(sum(pg_indexes_size(oid)), 0)::bigint AS vector_index_bytes
+                FROM pg_class WHERE oid IN (
+                    to_regclass('embeddings'), to_regclass('embedding_chunks'),
+                    to_regclass('embedding_jobs'), to_regclass('embedding_indexes')
+                )
+            """).fetchone())
+            sizes = [path.stat().st_size for path in self.blobs.iterdir() if path.is_file()]
+            return report | {"object_files": len(sizes), "object_bytes": sum(sizes)}
+
+
+def ranked_revisions(lists, *, unmerged):
+    rows_by_id = {}
+    rankings = []
+    for rows in lists:
+        ranking = []
+        for row in rows:
+            if row["unmerged"] == unmerged:
+                key = str(row["id"])
+                ranking.append(key)
+                rows_by_id[key] = rows_by_id.get(key, {}) | row
+        rankings.append(ranking)
+    ids, _ = rrf(rankings, rank_const=60)
+    ids.sort(key=lambda key: (-rows_by_id[key].get("exact_field", 0), not rows_by_id[key]["in_context"]))
+    return [rows_by_id[key] for key in ids]
+
+
+def render_revisions(rows, max_chars, *, excerpt_chars=None):
+    fields = ("id", "memory_id", "previous", "branch", "kind", "status", "scope", "decision_key",
+              "contexts", "evidence_ids", "effective_at", "recorded_at", "published_at", "abandoned_at")
+    output = []
+    left = max_chars
+    for index, row in enumerate(rows):
+        budget = left // (len(rows) - index)
+        if excerpt_chars is not None:
+            budget = min(budget, excerpt_chars)
+        reason = row["reason"]
+        shown_reason = reason[:budget // 2] if reason is not None else None
+        body = row["body"][:budget - len(shown_reason or "")]
+        left -= len(body) + len(shown_reason or "")
+        item = {field: row[field] for field in fields}
+        if row.get("unmerged") or excerpt_chars is not None:
+            item["branch_label"] = row["branch_label"]
+        for field in ("matched_fields", "matched_terms", "distance"):
+            if field in row:
+                item[field] = row[field]
+        output.append(item | {
+            "body": body, "reason": shown_reason,
+            "truncated": len(body) < len(row["body"]) or shown_reason != reason,
+        })
+    return output
+
 
 SEARCH_CTE = """
-WITH visible AS (
-    SELECT r.*, m.scope, m.decision_key, b.abandoned_at,
+WITH scoped AS (
+    SELECT r.*, m.scope, m.decision_key, b.abandoned_at, b.label AS branch_label,
+           (r.published_at <= %(known)s) IS TRUE AS published_visible,
            (r.branch = %(branch)s OR r.branch = %(predecessor)s OR r.contexts && %(contexts)s) IS TRUE AS in_context
     FROM revisions r JOIN memories m ON m.id = r.memory_id JOIN branches b ON b.id = r.branch
     WHERE r.recorded_at <= %(known)s
-      AND (r.published_at <= %(known)s OR r.branch = %(branch)s OR (%(history)s AND %(broader)s))
       AND (m.scope IN ('personal', %(scope)s) OR %(broader)s)
-      AND (%(history)s OR (
-           r.effective_at <= %(as_of)s AND r.status <> 'draft'
-           AND (r.status <> 'working' OR (r.branch = %(branch)s AND
-                (b.abandoned_at IS NULL OR b.abandoned_at > LEAST(%(known)s, %(as_of)s))))
-      ))
-), latest AS (
-    SELECT DISTINCT ON (memory_id) * FROM visible
+      AND (r.effective_at <= %(as_of)s OR (%(history)s AND NOT %(limit_history_as_of)s))
+      AND (%(history)s OR r.status <> 'draft')
+), visibility AS (
+    SELECT *,
+           (published_visible OR (%(history)s AND %(broader)s) OR (branch = %(branch)s AND (
+               %(history)s OR decision_key IS NULL OR NOT bool_or(published_visible) OVER (PARTITION BY memory_id)
+           ))) IS TRUE AS primary_visible
+    FROM scoped
+), primary_versions AS (
+    SELECT *, max(recorded_at) FILTER (WHERE status = 'retracted') OVER (PARTITION BY memory_id) AS withdrawn_at
+    FROM visibility WHERE primary_visible AND (
+        %(history)s OR status <> 'working' OR
+        (branch = %(branch)s AND (abandoned_at IS NULL OR abandoned_at > LEAST(%(known)s, %(as_of)s)))
+    )
+), primary_latest AS (
+    SELECT DISTINCT ON (memory_id) * FROM primary_versions
+    WHERE withdrawn_at IS NULL OR recorded_at >= withdrawn_at
     ORDER BY memory_id, effective_at DESC, recorded_at DESC, id DESC
-), candidates AS (
-    SELECT * FROM visible WHERE %(history)s
+), branch_versions AS (
+    SELECT *, max(recorded_at) FILTER (WHERE status = 'retracted')
+               OVER (PARTITION BY memory_id, branch) AS withdrawn_at
+    FROM visibility WHERE NOT %(history)s
+), branch_latest AS (
+    SELECT DISTINCT ON (memory_id, branch) * FROM branch_versions
+    WHERE withdrawn_at IS NULL OR recorded_at >= withdrawn_at
+    ORDER BY memory_id, branch, effective_at DESC, recorded_at DESC, id DESC
+), visible AS (
+    SELECT *, false AS unmerged FROM primary_versions WHERE %(history)s
     UNION ALL
-    SELECT * FROM latest
+    SELECT *, false AS unmerged FROM primary_latest
     WHERE NOT %(history)s AND (status IN ('active', 'working') OR
           (status = 'historical' AND (in_context OR %(broader)s)))
+    UNION ALL
+    SELECT *, true AS unmerged FROM branch_latest
+    WHERE NOT primary_visible AND (
+        status IN ('active', 'historical') OR
+        (status = 'working' AND (abandoned_at IS NULL OR abandoned_at > LEAST(%(known)s, %(as_of)s)))
+    )
+), candidates AS (
+    SELECT * FROM visible
+    WHERE %(broader)s OR in_context OR cardinality(contexts) = 0 OR cardinality(%(contexts)s::text[]) = 0
 )
 """
 
 TEXT_SEARCH = """
-SELECT * FROM candidates
-WHERE (%(broader)s OR in_context OR cardinality(contexts) = 0 OR cardinality(%(contexts)s::text[]) = 0)
-  AND (body ILIKE %(pattern)s OR search_terms @@ plainto_tsquery('simple', %(query)s)
-       OR body %% %(query)s OR decision_key = %(query)s)
-ORDER BY in_context DESC, (decision_key = %(query)s) DESC NULLS LAST, (body ILIKE %(pattern)s) DESC,
-         ts_rank(search_terms, plainto_tsquery('simple', %(query)s)) DESC,
-         similarity(body, %(query)s) DESC, effective_at DESC, id
-LIMIT %(candidate_limit)s
+, matches AS (
+    SELECT f.revision,
+           max(CASE WHEN f.content = %(phrase)s AND f.field = 'decision_key' THEN 2
+                    WHEN f.content = %(phrase)s AND f.field = 'contexts' THEN 1 ELSE 0 END) AS exact_field,
+           bool_or(f.content LIKE %(pattern)s) AS phrase_match,
+           max(CASE f.field WHEN 'decision_key' THEN 3 WHEN 'contexts' THEN 2 ELSE 1 END) AS field_weight,
+           count(DISTINCT term) AS coverage,
+           array_agg(DISTINCT f.field ORDER BY f.field) AS matched_fields,
+           (array_agg(DISTINCT term ORDER BY term) FILTER (WHERE term IS NOT NULL))[1:12] AS matched_terms
+    FROM revision_search_fields f JOIN candidates c ON c.id = f.revision
+    LEFT JOIN LATERAL (
+        SELECT term FROM unnest(%(terms)s::text[]) AS term WHERE term = ANY(f.terms)
+    ) AS hits ON true
+    WHERE f.terms && %(terms)s::text[] OR f.content LIKE %(pattern)s
+    GROUP BY f.revision
+), ranked AS (
+    SELECT c.*, m.exact_field, m.matched_fields, COALESCE(m.matched_terms, ARRAY[]::text[]) AS matched_terms,
+           row_number() OVER (PARTITION BY c.unmerged ORDER BY m.exact_field DESC, c.in_context DESC,
+               m.phrase_match DESC, m.coverage DESC, m.field_weight DESC, c.effective_at DESC, c.id) AS rank
+    FROM candidates c JOIN matches m ON m.revision = c.id
+)
+SELECT * FROM ranked WHERE rank <= %(candidate_limit)s ORDER BY unmerged, rank
 """
 
 VECTOR_SEARCH = """
-SELECT candidates.* FROM candidates JOIN embeddings e ON e.revision = candidates.id
-WHERE e.model = %(model)s AND vector_dims(e.values) = %(dimensions)s
-  AND (%(broader)s OR in_context OR cardinality(contexts) = 0 OR cardinality(%(contexts)s::text[]) = 0)
-ORDER BY in_context DESC, CASE WHEN vector_dims(e.values) = %(dimensions)s
-    THEN e.values <=> %(vector)s::vector END, candidates.id
-LIMIT %(candidate_limit)s
+, ranked AS (
+    SELECT candidates.*, row_number() OVER (PARTITION BY unmerged ORDER BY in_context DESC,
+        CASE WHEN vector_dims(e.values) = %(dimensions)s THEN e.values <=> %(vector)s::vector END,
+        candidates.id) AS rank
+    FROM candidates JOIN embeddings e ON e.revision = candidates.id
+    WHERE e.model = %(model)s AND vector_dims(e.values) = %(dimensions)s
+)
+SELECT * FROM ranked WHERE rank <= %(candidate_limit)s ORDER BY unmerged, rank
 """
 
 LOCAL_VECTOR_SEARCH = """
-SELECT candidates.*, score.distance
-FROM candidates
-JOIN LATERAL (
-    SELECT min(e.values <=> %(vector)s::vector) AS distance
-    FROM embedding_chunks e
-    WHERE e.index_id = %(index_id)s AND e.revision = candidates.id
-) score ON score.distance <= 0.65
-WHERE (%(broader)s OR in_context OR cardinality(contexts) = 0 OR cardinality(%(contexts)s::text[]) = 0)
-ORDER BY in_context DESC, score.distance, candidates.id
-LIMIT %(candidate_limit)s
+, ranked AS (
+    SELECT candidates.*, score.distance,
+           row_number() OVER (PARTITION BY unmerged ORDER BY score.distance, candidates.id) AS rank
+    FROM candidates
+    JOIN LATERAL (
+        SELECT min(e.values <=> %(vector)s::vector) AS distance
+        FROM embedding_chunks e
+        WHERE e.index_id = %(index_id)s AND e.revision = candidates.id
+    ) score ON score.distance IS NOT NULL
+)
+SELECT * FROM ranked WHERE rank <= %(candidate_limit)s ORDER BY unmerged, rank
+"""
+
+LIST_MEMORIES = """
+SELECT r.*, m.scope, m.decision_key, b.abandoned_at, b.label AS branch_label
+FROM revisions r JOIN memories m ON m.id = r.memory_id JOIN branches b ON b.id = r.branch
+WHERE (%(scope)s::text IS NULL OR m.scope = %(scope)s)
+  AND (cardinality(%(contexts)s::text[]) = 0 OR r.contexts @> %(contexts)s::text[])
+  AND (%(branch)s::uuid IS NULL OR r.branch = %(branch)s)
+  AND (%(status)s::text IS NULL OR r.status = %(status)s)
+  AND (%(published)s::boolean IS NULL OR (r.published_at IS NOT NULL) = %(published)s)
+  AND (%(recorded_from)s::timestamptz IS NULL OR r.recorded_at >= %(recorded_from)s)
+  AND (%(recorded_before)s::timestamptz IS NULL OR r.recorded_at < %(recorded_before)s)
+  AND (%(cursor_at)s::timestamptz IS NULL OR (r.recorded_at, r.id) < (%(cursor_at)s, %(cursor_id)s))
+ORDER BY r.recorded_at DESC, r.id DESC
+LIMIT %(limit)s
 """

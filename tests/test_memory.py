@@ -4,6 +4,7 @@ import shutil
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -80,7 +81,9 @@ def test_general_memory_gate_history_and_restore(runtime):
         original = invoke(client, "turn", **payload)
         assert original == invoke(client, "turn", **payload)
         first = original["revisions"][0]
-        assert invoke(client, "search", query="潮汐")["results"] == []
+        search = invoke(client, "search", query="潮汐")
+        assert search["results"] == []
+        assert [row["id"] for row in search["related_unmerged"]] == [first["id"]]
         assert invoke(client, "search", query="潮汐", branch=branch)["results"][0]["id"] == first["id"]
         invoke(client, "merge", branch=branch, revisions=[first["id"]])
         assert invoke(client, "search", query="潮汐", contexts=["other"])["results"] == []
@@ -129,16 +132,85 @@ def test_concurrent_merge_and_abandoned_history(runtime):
         invoke(client, "merge", branch=first, revisions=[a])
         conflicting = client.post("/api/merge", json={"branch": second, "revisions": [b]})
         assert conflicting.status_code == 409
-        assert invoke(client, "search", query="storage.primary", scope="project:ezremember")["results"][0]["id"] == a
+        search = invoke(client, "search", query="storage.primary", scope="project:ezremember")
+        assert search["results"][0]["id"] == a
+        assert search["related_unmerged"][0]["id"] == b
+        own_branch = invoke(client, "search", query="storage.primary", scope="project:ezremember", branch=second)
+        assert own_branch["results"][0]["id"] == a and own_branch["related_unmerged"][0]["id"] == b
+        assert not invoke(client, "search", query="storage.primary")["related_unmerged"]
         assert invoke(client, "search", query="SQLite", scope="project:ezremember", mode="history", broader=True)["results"][0]["id"] == b
         todo, why = record(client, first, 3, "原尝试的临时修改计划", status="working", contexts=["topic:trial"])
         invoke(client, "turn", **todo)
         ended = invoke(client, "abandon", branch=first, evidence_id=why, reason="范围扩大，停止原尝试",
                        successor={"key": "restart", "label": "重新开始"})
         assert invoke(client, "search", query="临时修改", branch=first)["results"] == []
+        assert invoke(client, "search", query="临时修改")["related_unmerged"] == []
         assert invoke(client, "search", query="临时修改", mode="history", branch=first)["results"]
         lesson = invoke(client, "search", query="范围扩大", branch=ended["successor"]["id"])["results"][0]
         assert lesson["id"] == ended["lesson_revision"]
+
+
+def test_chinese_label_search_list_and_retraction(runtime):
+    _, dsn, _ = runtime
+    open_client = lambda: TestClient(create_app(), headers={"Authorization": f"Bearer {TOKEN}"})
+    with open_client() as client:
+        branch = invoke(client, "branch", key="interview", label="面试笔记")["id"]
+        label = "Nimbus FDE 面试准备"
+        baseline = datetime.now(UTC).isoformat()
+        earlier, _ = record(client, branch, 1, "面试准备可以参考公开题目", contexts=["参考资料"])
+        target, evidence = record(
+            client, branch, 2, "技术面试的准备进度已经记录，下周完成第二次演练",
+            contexts=[label], decision_key="interview.prepStatus",
+        )
+        for payload in (earlier, target):
+            submitted = invoke(client, "turn", **payload)
+            invoke(client, "merge", branch=branch, revisions=[submitted["revisions"][0]["id"]])
+        current = submitted["revisions"][0]
+        with psycopg.connect(dsn) as db:
+            db.execute("DELETE FROM revision_search_fields WHERE revision = %s", (current["id"],))
+            db.execute("UPDATE revisions SET recorded_at = %s", (baseline,))
+
+    # 使用同一数据库重启，检验已有版本补建文本索引。
+    with open_client() as client:
+        for query in ("面试准备", "面试 准备", "面试准备 进度", label, "prep status"):
+            rows = invoke(client, "search", query=query, retrieval="lexical")["results"]
+            assert any(evidence in row["evidence_ids"] for row in rows), query
+            if "进度" in query or query == label:
+                assert rows[0]["id"] == current["id"], query
+        exact = invoke(client, "search", query=label)
+        assert exact["retrieval"] == "lexical" and exact["degraded_reason"] is None
+        assert "contexts" in exact["results"][0]["matched_fields"]
+        assert not invoke(client, "search", query="费马大定理", retrieval="lexical")["results"]
+
+        filters = {"scope": "personal", "branch": branch, "status": "active", "published": True,
+                   "recorded_from": baseline, "limit": 1}
+        page = invoke(client, "list_memories", **filters)
+        following = invoke(client, "list_memories", **filters, cursor=page["next_cursor"])
+        assert len({page["results"][0]["id"], following["results"][0]["id"]}) == 2
+        assert not following["next_cursor"]
+        assert not invoke(client, "list_memories", **filters, recorded_before=baseline)["results"]
+        assert invoke(client, "list_memories", **filters, contexts=[label])["results"][0]["id"] == current["id"]
+
+        before = datetime.now(UTC).isoformat()
+        why = invoke(client, "evidence", source="interview", locator="withdrawal", text="这条进度需要撤回")["id"]
+        request = {"branch": branch, "agent": "codex", "session_id": "chat-1", "turn_id": "withdrawal",
+                   "memory_id": current["memory_id"], "expected_revision": current["id"],
+                   "reason": "进度记录有误", "evidence_ids": [why]}
+        withdrawn = invoke(client, "retract", **request)
+        assert invoke(client, "retract", **request) == withdrawn
+        assert client.post("/api/retract", json=request | {"turn_id": "stale"}).status_code == 409
+        assert invoke(client, "search", query="interview.prepStatus")["results"][0]["id"] == current["id"]
+        retraction = withdrawn["revisions"][0]["id"]
+        invoke(client, "merge", branch=branch, revisions=[retraction])
+        assert not invoke(client, "search", query="interview.prepStatus")["results"]
+        assert invoke(client, "search", query="interview.prepStatus", as_of=before)["results"][0]["id"] == current["id"]
+        history = invoke(client, "search", query="interview.prepStatus", mode="history")["results"]
+        assert {row["id"] for row in history} == {current["id"], retraction}
+        assert next(row for row in history if row["id"] == retraction)["reason"] == request["reason"]
+        assert invoke(client, "read_evidence", id=evidence)["text"] == target["items"][0]["body"]
+        report = Store.from_env().storage_status()
+        assert report["evidence_count"] == report["object_files"] == report["referenced_objects"] == 3
+        assert report["object_bytes"] > 0 and report["database_bytes"] > 0
 
 
 def test_mcp_transport(runtime):
@@ -161,7 +233,7 @@ def test_mcp_transport(runtime):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         tools = await session.list_tools()
-                        assert {"search", "turn", "receipt"} <= {tool.name for tool in tools.tools}
+                        assert {"search", "turn", "receipt", "list_memories", "retract"} <= {tool.name for tool in tools.tools}
                         result = await session.call_tool("branch", {"request": {"key": "mcp", "label": "MCP 会话"}})
                         assert not result.isError and result.structuredContent is not None
                         branch = result.structuredContent["id"]
@@ -179,6 +251,8 @@ def test_mcp_transport(runtime):
                         await another.initialize()
                         hit = await another.call_tool("search", {"request": {"branch": branch, "query": "周三闭馆"}})
                         assert hit.structuredContent["results"][0]["id"] == revision
+                        listing = await another.call_tool("list_memories", {"request": {"branch": branch}})
+                        assert listing.structuredContent["results"][0]["id"] == revision
                 hook_event = {"hook_event_name": "Stop", "session_id": "mcp", "turn_id": "1"}
 
                 def receipt_call(operation, request):

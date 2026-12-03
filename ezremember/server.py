@@ -12,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .indexer import status
 from .local_model import SPEC, ModelUnavailable
-from .models import Abandon, Branch, Evidence, Merge, ReadEvidence, Receipt, Search, Turn
+from .models import Abandon, Branch, Evidence, ListMemories, Merge, ReadEvidence, Receipt, Retract, Search, Turn
 from .store import Error, Store
 
 
@@ -115,8 +115,20 @@ def create_app():
     @app.post("/api/search")
     @mcp.tool(structured_output=True)
     def search(request: Search) -> dict[str, Any]:
-        """直接提交文字查询。默认结合关键词和本地语义检索，支持历史模式和扩大范围。"""
+        """按正文、标签和决定键检索。默认精确命中可省去向量推理，并返回相关的未合并线索。"""
         return perform("search", request)
+
+    @app.post("/api/list_memories")
+    @mcp.tool(structured_output=True)
+    def list_memories(request: ListMemories) -> dict[str, Any]:
+        """按收录时间浏览记忆版本。支持范围、标签、分支、状态、发布情况和游标。"""
+        return perform("list_memories", request)
+
+    @app.post("/api/retract")
+    @mcp.tool(structured_output=True)
+    def retract(request: Retract) -> dict[str, Any]:
+        """依据证据撤回指定版本并提交收据。已发布内容的撤回版本通过合并生效。"""
+        return perform("retract", request)
 
     @app.post("/api/read_evidence")
     @mcp.tool(structured_output=True)

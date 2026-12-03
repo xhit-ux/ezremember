@@ -13,6 +13,7 @@ FILES = {
 }
 MODEL_DIGEST = FILES[MANIFEST]
 DIMENSIONS = 512
+QUERY_MAX_DISTANCE = 0.65
 CHUNK_BYTES = 8192
 INSTRUCTION = "Given a user query, retrieve personal memories relevant to that query"
 SPEC = {

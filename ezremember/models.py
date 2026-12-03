@@ -87,7 +87,7 @@ class Abandon(Input):
 
 class Search(Input):
     query: Short
-    retrieval: Literal["hybrid", "lexical", "semantic"] = "hybrid"
+    retrieval: Literal["auto", "hybrid", "lexical", "semantic"] = "auto"
     branch: UUID | None = None
     scope: Short | None = None
     contexts: Contexts = Field(default_factory=list)
@@ -100,6 +100,32 @@ class Search(Input):
     embedding: Vector | None = None
 
 
+class MemoryCursor(Input):
+    recorded_at: AwareDatetime
+    id: UUID
+
+
+class ListMemories(Input):
+    scope: Short | None = None
+    contexts: Contexts = Field(default_factory=list)
+    branch: UUID | None = None
+    status: Status | None = None
+    published: bool | None = None
+    recorded_from: AwareDatetime | None = None
+    recorded_before: AwareDatetime | None = None
+    cursor: MemoryCursor | None = None
+    limit: int = Field(default=8, ge=1, le=30)
+    max_chars: int = Field(default=2000, ge=100, le=30000)
+
+
+class Retract(Receipt):
+    branch: UUID
+    memory_id: UUID
+    expected_revision: UUID
+    reason: Body
+    evidence_ids: list[Short] = Field(min_length=1, max_length=100)
+
+
 class ReadEvidence(Input):
     id: Short
     offset: int = Field(default=0, ge=0)
@@ -107,7 +133,8 @@ class ReadEvidence(Input):
     binary: bool = False
 
 
-Operation = Literal["branch", "evidence", "turn", "receipt", "merge", "abandon", "search", "read_evidence"]
+Operation = Literal["branch", "evidence", "turn", "receipt", "merge", "abandon", "search",
+                    "list_memories", "retract", "read_evidence"]
 OPERATIONS = {
     "branch": Branch,
     "evidence": Evidence,
@@ -116,5 +143,7 @@ OPERATIONS = {
     "merge": Merge,
     "abandon": Abandon,
     "search": Search,
+    "list_memories": ListMemories,
+    "retract": Retract,
     "read_evidence": ReadEvidence,
 }

@@ -55,6 +55,8 @@ def main():
     hook.add_argument("--agent", choices=("codex", "claude-code", "opencode"), required=True)
     index = commands.add_parser("index", help="管理本地文本向量索引")
     index.add_argument("action", choices=("status", "rebuild", "run"))
+    storage = commands.add_parser("storage", help="查看数据库、向量索引和原始证据的使用量")
+    storage.add_argument("action", choices=("status",))
     bundle = commands.add_parser("bundle", help="导出或加载离线迁移包")
     bundle_actions = bundle.add_subparsers(dest="action", required=True)
     export = bundle_actions.add_parser("export")
@@ -112,6 +114,8 @@ def main():
         if args.action == "rebuild":
             store.initialize()
         result = (status if args.action == "status" else rebuild)(store)
+    elif args.command == "storage":
+        result = Store.from_env().storage_status()
     else:
         result = (backup if args.command == "backup" else restore)(Store.from_env(), args.path)
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))

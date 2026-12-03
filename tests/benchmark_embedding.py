@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import json
 import math
 import os
@@ -9,6 +10,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 from ezremember.local_model import MODEL
 
@@ -25,7 +28,10 @@ EXAMPLES = [
      "Which program checks the database readiness?"),
     ("activity", "使用原生轮次标识和 Stop Hook 核验用户表达的想法是否已登记。",
      "怎样知道本回合已经保存新灵感？"),
+    ("interview", "面试的准备进度已记录，下周完成第二次系统设计演练。", "面试准备 进度"),
 ]
+INTERVIEW_LABEL = "Nimbus FDE 面试准备"
+NEGATIVE_QUERIES = ("请解释费马大定理的证明过程", "古罗马澡堂怎样供应热水？")
 
 
 def timed(call):
@@ -63,6 +69,42 @@ def tokens(project, passages):
     return counts
 
 
+def inference_calls(project):
+    logs = subprocess.check_output(["docker", "logs", f"{project}-embedding-1"], stderr=subprocess.STDOUT)
+    return logs.count(b'"/api/embed"')
+
+
+async def mcp_measurements(client, project, scope, queries):
+    url = str(client.base_url).rstrip("/") + "/mcp/"
+    report = {}
+    async with httpx.AsyncClient(headers=client.headers, timeout=40) as transport:
+        async with streamable_http_client(url, http_client=transport) as (reader, writer, _):
+            async with ClientSession(reader, writer) as agent:
+                await agent.initialize()
+                for mode in ("lexical", "semantic", "hybrid", "auto", "list_memories"):
+                    sample_queries = queries if mode in ("lexical", "semantic", "hybrid") else [INTERVIEW_LABEL]
+                    responses, durations = [], []
+                    before = inference_calls(project)
+                    for query in sample_queries:
+                        operation = "list_memories" if mode == "list_memories" else "search"
+                        parameters = {"scope": scope, "limit": 5}
+                        if operation == "search":
+                            parameters.update(query=query, retrieval=mode)
+                        start = time.perf_counter()
+                        reply = await agent.call_tool(operation, {"request": parameters})
+                        durations.append((time.perf_counter() - start) * 1000)
+                        assert not reply.isError, reply
+                        responses.append(reply.model_dump_json(by_alias=True, exclude_none=True))
+                    report[mode] = percentiles(durations) | {
+                        "embedding_calls": inference_calls(project) - before,
+                        "responses": responses,
+                    }
+    for row in report.values():
+        row["qwen_tokens_full_mcp_result"] = tokens(project, row.pop("responses"))
+    assert report["auto"]["embedding_calls"] == report["list_memories"]["embedding_calls"] == 0
+    return report
+
+
 def run(client, project):
     def call(operation, **request):
         reply = client.post("/api/" + operation, json=request)
@@ -75,10 +117,17 @@ def run(client, project):
     for label, text, query in EXAMPLES:
         evidence = call("evidence", source=key, locator=label, text=text)["id"]
         expected[query] = evidence
-        items.append({"body": text, "evidence_ids": [evidence], "scope": key, "status": "active"})
+        item = {"body": text, "evidence_ids": [evidence], "scope": key, "status": "active"}
+        if label == "interview":
+            item["contexts"] = [INTERVIEW_LABEL]
+            expected.update({variant: evidence for variant in ("面试准备", "面试 准备", INTERVIEW_LABEL)})
+        items.append(item)
+    context_evidence = call("evidence", source=key, locator="interview-followup", text="系统设计演练改到下周。")["id"]
+    items.append({"body": "系统设计演练改到下周。", "evidence_ids": [context_evidence], "scope": key,
+                  "status": "working", "contexts": [INTERVIEW_LABEL]})
     payload = {"branch": branch, "agent": "benchmark", "session_id": key}
     revisions = call("turn", **payload, turn_id="quality", items=items)["revisions"]
-    call("merge", branch=branch, revisions=[row["id"] for row in revisions])
+    call("merge", branch=branch, revisions=[row["id"] for row in revisions[:-1]])
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         health = client.get("/health/embedding")
@@ -88,10 +137,10 @@ def run(client, project):
     else:
         raise RuntimeError(f"索引未就绪：{health.text}")
 
-    expected["请解释费马大定理的证明过程"] = None
-    report, records = {}, []
+    expected.update(dict.fromkeys(NEGATIVE_QUERIES))
+    report = {}
     for mode in ("lexical", "semantic", "hybrid"):
-        ranks, latencies = [], []
+        ranks, latencies, false_positives = [], [], {}
         for query, evidence in expected.items():
             for _ in range(3):
                 result, elapsed = timed(lambda: call("search", scope=key, query=query, retrieval=mode, limit=5))
@@ -102,12 +151,13 @@ def run(client, project):
             if evidence:
                 ranks.append(rank)
             else:
-                irrelevant = len(rows)
-            records.append((mode, "\n".join(row["body"] for row in rows)))
+                false_positives[query] = len(rows) + len(result["related_unmerged"])
         report[mode] = percentiles(latencies) | {
             "hit_at_5": sum(rank is not None for rank in ranks) / len(ranks),
-            "first_ranks": ranks, "irrelevant_on_negative_query": irrelevant,
+            "first_ranks": ranks, "false_positives": false_positives,
         }
+    if project:
+        report["mcp"] = asyncio.run(mcp_measurements(client, project, key, list(expected)))
 
     paragraphs = [
         line for line in Path("README.md").read_text(encoding="utf-8").splitlines() if 30 <= len(line) <= 1200
@@ -136,11 +186,6 @@ def run(client, project):
         "search_during_index": percentiles(concurrent) if concurrent else {},
     }
     if project:
-        counts = tokens(project, [passage for _, passage in records])
-        for mode in ("lexical", "semantic", "hybrid"):
-            report[mode]["qwen_tokens_returned"] = [
-                count for count, (method, _) in zip(counts, records, strict=True) if method == mode
-            ]
         peak = subprocess.check_output(
             ["docker", "exec", f"{project}-embedding-1", "cat", "/sys/fs/cgroup/memory.peak"],
             text=True, encoding="utf-8",

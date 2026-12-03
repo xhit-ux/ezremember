@@ -66,6 +66,7 @@ CREATE INDEX IF NOT EXISTS revisions_branch ON revisions (branch, recorded_at DE
 CREATE INDEX IF NOT EXISTS revisions_contexts ON revisions USING gin (contexts);
 CREATE INDEX IF NOT EXISTS revisions_search ON revisions USING gin (search_terms);
 CREATE INDEX IF NOT EXISTS revisions_trigrams ON revisions USING gin (body gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS revisions_recent ON revisions (recorded_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS receipts_turn ON receipts (agent, session_id, turn_id);
 ALTER TABLE branches DROP CONSTRAINT IF EXISTS branches_reason_source_fkey;
 ALTER TABLE branches ADD CONSTRAINT branches_reason_source_fkey FOREIGN KEY (reason_source) REFERENCES evidence(id);
