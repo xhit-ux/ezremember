@@ -1,8 +1,34 @@
 # ezremember
 
-ezremember 是供个人与多个 Agent 使用的通用记忆中枢。原始证据、记忆版本和上下文可以独立记录。项目、主题、时间、参与者和 Git 提交是可选关联。
+**ezremember 是可以独立部署的通用个人记忆中枢。** 将服务集中运行在云服务器、家用服务器或一台独立主机上。不同设备上的 Agent 安装 Skill，配置 MCP 地址和访问令牌，就能连接同一套记忆。PostgreSQL、原始证据、文本向量化和索引都由服务端管理。
 
-## 启动
+一段日常对话、一个灵感、一份资料或一项项目决定，都可以保存为带出处的记忆。换设备或 Agent 后，仍能查到当时的原话、后续修订和当前适用的结论。项目、主题、参与者和 Git 提交可按需关联。
+
+```mermaid
+flowchart LR
+    subgraph Clients["Agent 客户端"]
+        Codex["Codex"]
+        Claude["Claude Code"]
+        OpenCode["OpenCode"]
+    end
+    subgraph Host["独立主机 · Docker Compose"]
+        Hub["ezremember 服务"]
+        Postgres["PostgreSQL + pgvector"]
+        Evidence["原始证据目录"]
+        Indexer["索引进程"]
+        Ollama["Ollama · CPU 文本向量化"]
+        Hub --> Postgres
+        Hub --> Evidence
+        Hub --> Ollama
+        Postgres <--> Indexer
+        Indexer --> Ollama
+    end
+    Codex <-->|MCP| Hub
+    Claude <-->|MCP| Hub
+    OpenCode <-->|MCP| Hub
+```
+
+## 部署记忆中枢
 
 需要 Docker Compose。创建本地 `.env`，为下面两项分别设置随机值，然后启动服务。访问令牌至少 24 个字节。
 
@@ -15,7 +41,27 @@ EZREMEMBER_TOKEN=<随机令牌>
 docker compose up --build -d
 ```
 
-HTTP 接口默认使用 `http://127.0.0.1:8400/api/`，MCP 使用 `http://127.0.0.1:8400/mcp/`。健康检查为 `GET /health`。将令牌设为 Agent 进程的 `EZREMEMBER_TOKEN`，HTTP 和 MCP 请求需带 `Authorization: Bearer <令牌>`。新数据目录从空记忆库开始。运行 `docker compose down` 可停止服务并删除项目容器和网络，再次启动时继续使用持久目录中的数据。
+Compose 默认将服务绑定到部署主机的 `127.0.0.1:8400`。在这台主机上访问 `GET /health` 检查服务，HTTP 接口位于 `/api/`，MCP 位于 `/mcp/`。
+
+### 供其他设备上的 Agent 连接
+
+将 Agent 可访问的域名指向部署主机，再配置 HTTPS 反向代理。以下示例适用于在同一台主机上运行的 Caddy。替换示例域名后，代理会将请求转发到中枢，并保留 `/mcp/` 路径与 `Authorization` 请求头。PostgreSQL 和 Ollama 继续通过 Compose 内部网络供中枢使用。
+
+```caddyfile
+memory.example.com {
+    reverse_proxy 127.0.0.1:8400
+}
+```
+
+从 Agent 所在的设备验证 HTTPS 连接。健康检查返回 `{"status":"ok"}` 后，可以在客户端配置 `https://memory.example.com/mcp/`。
+
+```sh
+curl https://memory.example.com/health
+```
+
+### 数据与索引
+
+可通过 `EZREMEMBER_DATA_DIR` 设置持久数据目录，默认使用工作区的 `.ezremember/data`。新数据目录从空记忆库开始。运行 `docker compose down` 可停止服务并删除项目容器和网络，再次启动时继续读取持久目录中的数据。
 
 Compose 使用 Ollama 在 CPU 上运行 `qwen3-embedding:0.6b`，由独立的 `indexer` 生成 512 维向量。首次启动需要下载约 639 MB 权重。模型保存在数据根目录的 `models/ollama`，后续启动验证本地清单和权重摘要。Ollama 只接入 Compose 内部网络，配置为单并发、4 个 CPU 核的配额及 4 GiB 内存上限。
 
@@ -28,21 +74,23 @@ docker compose exec hub ezremember index rebuild
 
 已有库启动后自动为历史版本补建索引。重建期间继续使用当前索引，在新索引完整后切换。Ollama 临时停止期间可以提交记忆，索引任务会在服务可用后继续。摘要或向量格式出现错误时，查看索引报告，核对模型文件后执行重建。
 
-本机命令使用 Python 3.12 和 `uv sync` 安装。运行 `uv run ezremember --help` 查看命令，或用 `uv tool install .` 安装后直接运行 `ezremember`。自定义数据根目录可设置 `EZREMEMBER_DATA_DIR`，默认在工作区的 `.ezremember/data`。
-
 ## 接入 Agent
 
-将本仓库的 `skills/ezremember` 安装到各 Agent 自己的 Skill 目录。习惯在会话启动时加载全局指令的用户，可以加一条“每轮结束之前执行 ezremember Skill 的记忆检查”。在各 Agent 中登记同一个 MCP URL。
+1. 将仓库中的 [ezremember Skill](skills/ezremember) 安装到 Agent 的 Skill 目录。Skill 指导 Agent 何时查询已有记忆、何时提交新内容，以及怎样引用原始证据。
+2. 配置服务的 MCP 地址。下面使用远程域名示例。同机部署时使用 `http://127.0.0.1:8400/mcp/`。
+3. 在运行 Agent 的环境中设置与服务端相同的 `EZREMEMBER_TOKEN`。客户端以 `Authorization: Bearer <令牌>` 认证。
+
+完成以上三步即可通过 MCP 读写记忆。需要客户端自动核验每轮收据时，可以配置下方的 Hooks。
 
 ### Codex
 
 ```toml
 [mcp_servers.ezremember]
-url = "http://127.0.0.1:8400/mcp/"
+url = "https://memory.example.com/mcp/"
 bearer_token_env_var = "EZREMEMBER_TOKEN"
 ```
 
-在支持原生 Hooks 的 Codex 配置中，把以下条目合并进 `hooks.json` 的现有 `hooks`。需要能从 Hook 进程的 PATH 调用 `ezremember`，也可以填写可执行文件的绝对路径。
+如需自动核验收据，在支持原生 Hooks 的 Codex 中，将以下条目合并进 `hooks.json` 的现有 `hooks`。确保 Hook 进程能从 PATH 调用 `ezremember`。
 
 ```json
 {
@@ -60,10 +108,11 @@ bearer_token_env_var = "EZREMEMBER_TOKEN"
 ### Claude Code
 
 ```sh
-claude mcp add --transport http ezremember http://127.0.0.1:8400/mcp/ --header 'Authorization: Bearer <令牌>'
+claude mcp add --transport http ezremember https://memory.example.com/mcp/ \
+  --header "Authorization: Bearer ${EZREMEMBER_TOKEN}"
 ```
 
-将上例中 `Stop` 条目的命令改为 `ezremember hook --agent claude-code`，合并到 Claude Code 的设置 JSON。该 Hook 从 Claude Code 提供的原生记录中取得最后一条用户消息 UUID，最多请求补交一次收据。缺少转录位置时返回未核验提示。
+如需自动核验收据，将 Codex 示例中 `Stop` 条目的命令改为 `ezremember hook --agent claude-code`，合并到 Claude Code 的设置 JSON。该 Hook 从 Claude Code 提供的原生记录中取得最后一条用户消息 UUID，最多请求补交一次收据。缺少转录位置时返回未核验提示。
 
 ### OpenCode
 
@@ -72,7 +121,7 @@ claude mcp add --transport http ezremember http://127.0.0.1:8400/mcp/ --header '
   "mcp": {
     "ezremember": {
       "type": "remote",
-      "url": "http://127.0.0.1:8400/mcp/",
+      "url": "https://memory.example.com/mcp/",
       "headers": {"Authorization": "Bearer {env:EZREMEMBER_TOKEN}"}
     }
   }
@@ -83,7 +132,9 @@ OpenCode 可按 Skill 执行逐轮检查。安装了能够提供原生轮次标�
 
 ## 最常用的操作
 
-API、MCP 和 CLI 使用同一数据结构。HTTP 直接发送 JSON 对象，MCP 将对象放在 `request` 中。使用 `ezremember call <操作> <JSON文件>` 可以从命令行调用，省略路径时读取标准输入。
+HTTP API、MCP 和 CLI 使用同一数据结构。HTTP 直接发送 JSON 对象，MCP 将对象放在 `request` 中。
+
+需要通过命令行操作或运行 Hooks 时，可以用 Python 3.12 和 `uv tool install .` 安装 `ezremember`。连接远程服务时，将 `EZREMEMBER_URL` 设置为服务根地址，例如 `https://memory.example.com`，并设置 `EZREMEMBER_TOKEN`。使用 `ezremember call <操作> <JSON文件>` 发起调用，省略文件路径时读取标准输入。
 
 - `branch` 创建或接续一个由调用者保留稳定 `key` 的记忆分支。
 - `evidence` 保存正文或附件，`source` 和 `locator` 一起标识原始位置。二进制文件可以用 `ezremember attach` 上传。
