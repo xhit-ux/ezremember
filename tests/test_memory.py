@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import shutil
 import socket
@@ -19,6 +20,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from ezremember.backup import backup, restore
+from ezremember.cli import call
 from ezremember.hooks import run_hook
 from ezremember.server import create_app
 from ezremember.store import Store
@@ -213,6 +215,92 @@ def test_chinese_label_search_list_and_retraction(runtime):
         assert report["object_bytes"] > 0 and report["database_bytes"] > 0
 
 
+def test_codex_only_checks_compaction():
+    for event, source in [
+        ("UserPromptSubmit", None), ("Stop", None),
+        ("SessionStart", "startup"), ("SessionStart", "resume"), ("SessionStart", "clear"),
+    ]:
+        payload = {"hook_event_name": event, "source": source, "session_id": "chat", "turn_id": "1"}
+        assert run_hook(payload, "codex", None) == {}
+
+    compact = {"hook_event_name": "SessionStart", "source": "compact", "session_id": "chat"}
+    assert "缺少会话记录" in run_hook(compact, "codex", None)["systemMessage"]
+
+
+def test_compaction_progress(runtime, monkeypatch):
+    _, _, root = runtime
+    transcript = root / "会话.jsonl"
+    payload = {"hook_event_name": "SessionStart", "source": "compact",
+               "session_id": "chat-1", "transcript_path": str(transcript)}
+
+    def append(kind, **data):
+        with transcript.open("a", encoding="utf-8") as file:
+            print(json.dumps({"type": kind, "payload": data}), file=file)
+
+    def api(operation, request):
+        return invoke(client, operation, **request)
+
+    with TestClient(create_app(), headers={"Authorization": f"Bearer {TOKEN}"}) as client:
+        branch = invoke(client, "branch", key="codex:chat-1", label="压缩整理")["id"]
+        identity = {"branch": branch, "session_id": "chat-1", "agent": "codex"}
+        append("session_meta", id="chat-1")
+        append("turn_context", turn_id="same-turn")
+        assert "未找到压缩记录" in run_hook(payload, "codex", api)["systemMessage"]
+        append("compacted", compaction_response_id="first", message="摘要不应重复注入")
+        first = run_hook(payload, "codex", api)["hookSpecificOutput"]
+        assert first["hookEventName"] == "SessionStart"
+        assert "compact:first" in first["additionalContext"]
+        assert "摘要不应重复注入" not in first["additionalContext"]
+        assert invoke(client, "turn", **identity, turn_id="compact:first")["status"] == "no_changes"
+        assert run_hook(payload, "codex", api) == {}
+
+        immediate, _ = record(client, branch, "same-turn", "记住周末去图书馆")
+        receipt = invoke(client, "turn", **immediate)
+        append("event_msg", type="item_completed", item={
+            "type": "McpToolCall", "server": "ezremember", "tool": "turn",
+            "arguments": {"request": immediate}, "result": {"structuredContent": receipt},
+        })
+        append("compacted", window_id="second", message="")
+        with socket.socket() as offline:
+            offline.bind(("127.0.0.1", 0))
+            monkeypatch.setenv("EZREMEMBER_URL", f"http://127.0.0.1:{offline.getsockname()[1]}")
+            assert "下次压缩" in run_hook(payload, "codex", call)["systemMessage"]
+        assert run_hook(payload | {"source": "resume"}, "codex", None) == {}
+        assert invoke(client, "receipt", **identity, turn_id="compact:second")["status"] == "missing"
+        assert "compact:second" in run_hook(payload, "codex", api)["hookSpecificOutput"]["additionalContext"]
+
+        append("compacted", compaction_response_id="third", message="整理所有未完成内容")
+        context = run_hook(payload, "codex", api)["hookSpecificOutput"]["additionalContext"]
+        assert "compact:third" in context and branch in context
+        assert '"start": 4' in context and '"end": 6' in context
+        assert '"summaries": [5, 6]' in context and '"saved": [4]' in context
+        assert "记住周末去图书馆" not in context
+        new, _ = record(client, branch, "compact:third", "图书馆周日提前闭馆")
+        submitted = invoke(client, "turn", **new)
+        assert submitted["status"] == "submitted"
+        assert run_hook(payload, "codex", api) == {}
+        assert invoke(client, "turn", **new) == submitted
+        assert len(invoke(client, "list_memories", branch=branch)["results"]) == 2
+
+        pending, source = record(client, branch, "before-close", "以后改去社区书屋")
+        assert invoke(client, "turn", **pending)["status"] == "submitted"
+        append("event_msg", type="item_completed", item={
+            "type": "McpToolCall", "server": "ezremember", "tool": "turn",
+            "arguments": {"request": pending},
+        })
+        ended = invoke(client, "abandon", branch=branch, reason="调整阅读地点", evidence_id=source,
+                       successor={"key": "codex:chat-1:reading", "label": "社区书屋"})
+        append("event_msg", type="item_completed", item={
+            "type": "McpToolCall", "server": "ezremember", "tool": "abandon",
+            "result": {"structuredContent": ended},
+        })
+        append("compacted", message="只有摘要")
+        context = run_hook(payload, "codex", api)["hookSpecificOutput"]["additionalContext"]
+        assert ended["successor"]["id"] in context
+        assert '"saved": [7]' in context and "compact:line:9" in context
+        assert '"start": 7' in context
+
+
 def test_mcp_transport(runtime):
     server = uvicorn.Server(uvicorn.Config(create_app(), log_level="error"))
     with socket.socket() as listener:
@@ -264,7 +352,9 @@ def test_mcp_transport(runtime):
                     return response.json()
 
                 assert run_hook(hook_event, "codex", receipt_call) == {}
-                assert run_hook(hook_event | {"turn_id": "2"}, "codex", receipt_call)["decision"] == "block"
+                assert run_hook(hook_event | {"turn_id": "2"}, "codex", receipt_call) == {}
+                assert run_hook(hook_event, "claude-code", receipt_call)["decision"] == "block"
+                assert "systemMessage" in run_hook(hook_event | {"stop_hook_active": True}, "claude-code", receipt_call)
         try:
             asyncio.run(exercise())
         finally:

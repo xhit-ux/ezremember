@@ -4,6 +4,7 @@ import json
 import mimetypes
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -17,13 +18,13 @@ from .models import OPERATIONS
 from .store import BLOB_LIMIT, Store
 
 
-def call(operation, request):
+def call(operation, request, *, timeout=90):
     url = os.environ.get("EZREMEMBER_URL", "http://127.0.0.1:8400")
     headers = {"Authorization": "Bearer " + os.environ["EZREMEMBER_TOKEN"]}
     value = OPERATIONS[operation].model_validate(request)
     response = httpx.post(
         f"{url.rstrip('/')}/api/{operation}", headers=headers,
-        json=value.model_dump(mode="json"), timeout=90,
+        json=value.model_dump(mode="json"), timeout=timeout,
     )
     if not response.is_success:
         raise ValueError(f"{response.status_code} {response.text}")
@@ -51,7 +52,7 @@ def main():
     attach.add_argument("--source", required=True)
     attach.add_argument("--locator", required=True)
     attach.add_argument("--offset", type=int, default=0)
-    hook = commands.add_parser("hook", help="从客户端事件核对本轮 gate 收据")
+    hook = commands.add_parser("hook", help="处理 Codex 压缩事件或其他客户端的收据检查")
     hook.add_argument("--agent", choices=("codex", "claude-code", "opencode"), required=True)
     index = commands.add_parser("index", help="管理本地文本向量索引")
     index.add_argument("action", choices=("status", "rebuild", "run"))
@@ -79,7 +80,9 @@ def main():
         result = call(args.operation, request)
     elif args.command == "hook":
         payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-        result = run_hook(payload, args.agent, call)
+        result = run_hook(payload, args.agent, partial(call, timeout=2) if args.agent == "codex" else call)
+        sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8") + b"\n")
+        return 0
     elif args.command == "manifest":
         result = manifest(args.root, args.verify)
     elif args.command == "history":

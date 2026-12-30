@@ -80,7 +80,7 @@ docker compose exec hub ezremember index rebuild
 2. 配置服务的 MCP 地址。下面使用远程域名示例。同机部署时使用 `http://127.0.0.1:8400/mcp/`。
 3. 在运行 Agent 的环境中设置与服务端相同的 `EZREMEMBER_TOKEN`。客户端以 `Authorization: Bearer <令牌>` 认证。
 
-完成以上三步即可通过 MCP 读写记忆。需要客户端自动核验每轮收据时，可以配置下方的 Hooks。
+完成以上三步即可通过 MCP 读写记忆。需要自动整理时，再配置客户端支持的 Hook。
 
 ### Codex
 
@@ -90,20 +90,26 @@ url = "https://memory.example.com/mcp/"
 bearer_token_env_var = "EZREMEMBER_TOKEN"
 ```
 
-如需自动核验收据，在支持原生 Hooks 的 Codex 中，将以下条目合并进 `hooks.json` 的现有 `hooks`。确保 Hook 进程能从 PATH 调用 `ezremember`。
+**普通对话不自动检查记忆。** 说“记住这件事”时，当前 Agent 当场保存内容和出处。需要回顾历史时，仍可直接查询。没有触发压缩的短会话只保存明确要求记录的内容。
+
+如需在手动或自动压缩后集中整理，请安装或更新 Skill 和命令行工具，确保 Hook 进程能调用 `ezremember`，并将 `EZREMEMBER_URL` 和 `EZREMEMBER_TOKEN` 指向 MCP 使用的同一服务。将下面的 `SessionStart` 条目合并进 `hooks.json`。升级时移除 ezremember 的旧 `UserPromptSubmit` 和 `Stop` 条目，保留其他 Hook。
 
 ```json
 {
   "hooks": {
-    "UserPromptSubmit": [
-      {"hooks": [{"type": "command", "command": "ezremember hook --agent codex"}]}
-    ],
-    "Stop": [
-      {"hooks": [{"type": "command", "command": "ezremember hook --agent codex"}]}
+    "SessionStart": [
+      {
+        "matcher": "^compact$",
+        "hooks": [{"type": "command", "command": "ezremember hook --agent codex", "timeout": 10}]
+      }
     ]
   }
 }
 ```
+
+在 Codex 设置的 Hooks 页面或 CLI 的 `/hooks` 中审查并信任这条命令。压缩后的下一次模型请求会收到待整理的会话范围。Hook 在本机读取会话记录，仅向中枢查询收据。当前 Agent 按需核对原话，跳过已保存内容，用一份压缩收据确认整段进度。
+
+如果中枢离线、会话记录不可读或整理中断，主任务继续。下次在同一会话中压缩时，从上次成功的位置补做。重新打开会话不会触发整理。
 
 ### Claude Code
 
@@ -112,7 +118,7 @@ claude mcp add --transport http ezremember https://memory.example.com/mcp/ \
   --header "Authorization: Bearer ${EZREMEMBER_TOKEN}"
 ```
 
-如需自动核验收据，将 Codex 示例中 `Stop` 条目的命令改为 `ezremember hook --agent claude-code`，合并到 Claude Code 的设置 JSON。该 Hook 从 Claude Code 提供的原生记录中取得最后一条用户消息 UUID，最多请求补交一次收据。缺少转录位置时返回未核验提示。
+如需自动核验收据，在 Claude Code 设置的 `hooks.Stop` 中添加命令 `ezremember hook --agent claude-code`。该 Hook 从 Claude Code 提供的原生记录中取得最后一条用户消息 UUID，最多请求补交一次收据。缺少转录位置时返回未核验提示。
 
 ### OpenCode
 
